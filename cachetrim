@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Remove uninstalled pacman cache files recoverable from the Arch archives."""
+
+import argparse
+import os
+import re
+import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+ARCHIVE = "https://archive.archlinux.org/packages/.all/"
+KEYRING = "/usr/share/pacman/keyrings/archlinux.gpg"
+MAX_SIG = 64 * 1024
+PACKAGE = re.compile(
+    r"(?P<name>[\w@+][\w@+.-]*)-"
+    r"(?P<version>(?:\d+:)?[\w+.~@]+-\d+(?:\.\d+)?)-"
+    r"(?:any|x86_64|i686)\.pkg\.tar\.(?:zst|xz|gz|bz2|Z|lrz|lz4|lz|lzo)"
+    r"(?:\.sig)?",
+    re.ASCII,
+)
+
+
+def installed_packages():
+    output = subprocess.check_output(["pacman", "-Q", "--color", "never"], text=True)
+    installed = set()
+    for line in output.splitlines():
+        name, version = line.split()
+        installed.add((name, version))
+    if not installed:
+        raise ValueError("pacman returned no installed packages")
+    return installed
+
+
+class ArchiveRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, *args):
+        redirect = super().redirect_request(req, *args)
+        if redirect.type != "https":
+            raise URLError("insecure archive redirect")
+        # Keep HEAD across the redirects to the Internet Archive.
+        redirect.method = req.get_method()
+        return redirect
+
+
+def archived_signature(filename):
+    # Arch redirects files it no longer hosts to the Internet Archive.
+    opener = build_opener(ArchiveRedirect)
+    url = ARCHIVE + quote(filename, safe=":@+")
+    try:
+        with opener.open(url + ".sig", timeout=20) as response:
+            if response.status != 200 or response.headers.get_content_maintype() == "text":
+                return None
+            signature = response.read(MAX_SIG + 1)
+            if not 0 < len(signature) <= MAX_SIG or response.length:
+                return None
+        with opener.open(Request(url, method="HEAD"), timeout=20) as response:
+            if response.status != 200 or response.headers.get_content_maintype() == "text":
+                return None
+            if response.headers.get("Content-Length") == "0":
+                return None
+        return signature
+    except HTTPError as error:
+        if error.code != 404:
+            print(f"Skipping {filename}: {error}", file=sys.stderr)
+    except (OSError, HTTPException) as error:
+        print(f"Skipping {filename}: {error}", file=sys.stderr)
+
+
+def identity(info):
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def candidates(directory, installed):
+    groups = {}
+    for filename in os.listdir(directory):
+        match = PACKAGE.fullmatch(filename)
+        if not match:
+            continue
+        package = match["name"], match["version"]
+        if package in installed:
+            continue
+        try:
+            original = identity(os.stat(filename, dir_fd=directory, follow_symlinks=False))
+        except FileNotFoundError:
+            continue
+        if original:
+            base = filename.removesuffix(".sig")
+            groups.setdefault(base, []).append((filename, package, original))
+    return groups
+
+
+def matches(directory, filename, original, signature, keys):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(filename, flags, dir_fd=directory), "rb") as file:
+        info = os.fstat(file.fileno())
+        if identity(info) != original:
+            return False
+        if filename.endswith(".sig"):
+            return info.st_size == len(signature) and file.read(MAX_SIG + 1) == signature
+        # Have gpgv read the already-open regular file, even if its name changes.
+        return subprocess.run(
+            ["gpgv", "--keyring", f"/proc/self/fd/{keys}", "-", f"/proc/self/fd/{file.fileno()}"],
+            input=signature, pass_fds=(keys, file.fileno()), stderr=subprocess.DEVNULL,
+        ).returncode == 0
+
+
+def trim(directory, keys):
+    groups = candidates(directory, installed_packages())
+    if not groups:
+        return
+
+    # Arch ships an armored public key block. gpgv needs a binary keyring.
+    subprocess.run(
+        ["gpg", "--no-options", "--batch", "--dearmor", "-o", "-", KEYRING],
+        stdout=keys, check=True,
+    )
+    verified = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for files, signature in zip(groups.values(), pool.map(archived_signature, groups)):
+            if not signature:
+                continue
+            for filename, package, original in files:
+                try:
+                    if matches(directory, filename, original, signature, keys):
+                        verified.append((filename, package, original))
+                except OSError as error:
+                    if error.filename == "gpgv":
+                        raise
+                    print(f"Skipping {filename}: {error}", file=sys.stderr)
+
+    # Archive lookups can take a while. Recheck both pacman and the files.
+    if not verified:
+        return
+    installed = installed_packages()
+    for filename, package, original in verified:
+        if package in installed:
+            continue
+        try:
+            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+            if identity(info) == original:
+                os.unlink(filename, dir_fd=directory)
+                print(filename)
+        except FileNotFoundError:
+            continue
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--delete", action="store_true", help="verify and delete archived duplicates")
+    parser.add_argument("cachedir", nargs="?")
+    args = parser.parse_args()
+    if not args.delete:
+        print("pass --delete to delete")
+        return
+    if not args.cachedir:
+        parser.error("--delete requires a cache directory")
+
+    path = Path(args.cachedir)
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.path.samestat(os.fstat(directory), os.stat("/")):
+            parser.error("the filesystem root is not a cache directory")
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
+            parser.error(f"cannot delete files in {path}")
+        with os.fdopen(os.memfd_create("archlinux.gpg"), "wb") as keys:
+            trim(directory, keys.fileno())
+    finally:
+        os.close(directory)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"cachetrim: {error}")
