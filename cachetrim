@@ -111,17 +111,17 @@ def matches(directory, filename, original, signature, keys):
         ).returncode == 0
 
 
-def trim(directory, keys):
+def verified_files(directory, keys):
     groups = candidates(directory, installed_packages())
     if not groups:
-        return
+        return {}
 
     # Arch ships an armored public key block. gpgv needs a binary keyring.
     subprocess.run(
         ["gpg", "--no-options", "--batch", "--dearmor", "-o", "-", KEYRING],
         stdout=keys, check=True,
     )
-    verified = []
+    verified = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
         for files, signature in zip(groups.values(), pool.map(archived_signature, groups)):
             if not signature:
@@ -129,24 +129,48 @@ def trim(directory, keys):
             for filename, package, original in files:
                 try:
                     if matches(directory, filename, original, signature, keys):
-                        verified.append((filename, package, original))
+                        verified[filename] = (package, original)
                 except OSError as error:
                     if error.filename == "gpgv":
                         raise
                     print(f"Skipping {filename}: {error}", file=sys.stderr)
 
-    # Archive lookups can take a while. Recheck both pacman and the files.
-    if not verified:
+    return verified
+
+
+def delete_verified(directory, verified, args):
+    if not args.delete or not verified:
         return
+    cache = Path(args.cachedir).absolute()
+    opened = os.fstat(directory)
     installed = installed_packages()
-    for filename, package, original in verified:
-        if package in installed:
+    for filename, (package, original) in verified.items():
+        # Only a verified basename belonging to this exact package may be unlinked.
+        match = PACKAGE.fullmatch(filename)
+        if not match or (match["name"], match["version"]) != package:
             continue
+        if not original or package in installed:
+            continue
+        if args.testing:
+            print(f"Delete {str(cache / filename)!r}? [y/N] ", end="", file=sys.stderr, flush=True)
+            answer = sys.stdin.readline()
+            if not answer:
+                return
+            if answer.strip().lower() not in ("y", "yes"):
+                continue
+            # An installation may have finished while we waited for input.
+            installed = installed_packages()
+            if package in installed:
+                continue
+
+        if not os.path.samestat(opened, cache.stat(follow_symlinks=False)):
+            raise ValueError("cache directory changed during the scan")
         try:
             info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-            if identity(info) == original:
-                os.unlink(filename, dir_fd=directory)
-                print(filename)
+            if identity(info) != original:
+                continue
+            os.unlink(filename, dir_fd=directory)
+            print(filename)
         except FileNotFoundError:
             continue
 
@@ -154,6 +178,7 @@ def trim(directory, keys):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--delete", action="store_true", help="verify and delete archived duplicates")
+    parser.add_argument("--testing", action="store_true", help="with --delete, ask before deleting each file")
     parser.add_argument("cachedir", nargs="?")
     args = parser.parse_args()
     if not args.delete:
@@ -170,7 +195,8 @@ def main():
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
             parser.error(f"cannot delete files in {path}")
         with os.fdopen(os.memfd_create("archlinux.gpg"), "wb") as keys:
-            trim(directory, keys.fileno())
+            verified = verified_files(directory, keys.fileno())
+        delete_verified(directory, verified, args)
     finally:
         os.close(directory)
 
@@ -178,5 +204,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"cachetrim: {error}")
