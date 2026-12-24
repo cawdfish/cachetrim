@@ -11,11 +11,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 ARCHIVE = "https://archive.archlinux.org/packages/.all/"
@@ -44,47 +41,46 @@ def installed_packages():
     return installed
 
 
-class ArchiveRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, *args):
-        redirect = super().redirect_request(req, *args)
-        if redirect.type != "https":
-            raise URLError("insecure archive redirect")
-        # Keep HEAD across the redirects to the Internet Archive.
-        redirect.method = req.get_method()
-        return redirect
+def archive_request(url, *, head=False):
+    # Let curl handle proxy settings and HTTPS redirects. Keep its status
+    # separate from the binary signature and allow room for archive error pages.
+    options = ["--head", "--output", os.devnull] if head else ["--max-filesize", str(256 * 1024)]
+    result = subprocess.run(
+        ["curl", "--disable", "--silent", "--show-error", "--location", "--proto", "=https",
+         "--max-redirs", "10", "--connect-timeout", "20", "--max-time", "60", *options,
+         "--write-out", "%{stderr}\n%{response_code}\n%{url_effective}\n%header{content-length}\n%header{content-type}",
+         url],
+        capture_output=True,
+    )
+    fields = result.stderr.rsplit(b"\n", 4)
+    if len(fields) != 5:
+        raise OSError(f"curl returned no response details (exit {result.returncode})")
+    diagnostics, status, location, length, content_type = fields
+    if status in (b"404", b"410"):
+        return None
+    # The Internet Archive also returns 503 when the entire item is missing.
+    if status == b"503" and location.startswith(b"https://archive.org/download/archlinux_pkg_"):
+        if MISSING_ITEM in result.stdout:
+            return None
+    if result.returncode:
+        message = diagnostics.decode(errors="replace").partition("\n")[0]
+        raise OSError(re.sub(r"://[^/\s]*@", "://***@", message) or f"curl exited {result.returncode}")
+    if status != b"200":
+        raise OSError(f"HTTP {status.decode()}")
+    if b"/" not in content_type or content_type.lower().startswith(b"text/") or length == b"0":
+        return None
+    return result.stdout
 
 
 def archived_signature(filename):
-    # Arch redirects files it no longer hosts to the Internet Archive.
-    opener = build_opener(ArchiveRedirect)
     url = ARCHIVE + quote(filename, safe=":@+")
     try:
-        with opener.open(url + ".sig", timeout=20) as response:
-            if response.status != 200 or response.headers.get_content_maintype() == "text":
-                return None
-            signature = response.read(MAX_SIG + 1)
-            if not 0 < len(signature) <= MAX_SIG or response.length:
-                return None
-        with opener.open(Request(url, method="HEAD"), timeout=20) as response:
-            if response.status != 200 or response.headers.get_content_maintype() == "text":
-                return None
-            if response.headers.get("Content-Length") == "0":
-                return None
-        return signature
-    except HTTPError as error:
-        try:
-            if error.code in (404, 410):
-                return None
-            # The Internet Archive also returns 503 when the entire item is missing.
-            if error.code == 503 and error.url.startswith("https://archive.org/download/archlinux_pkg_"):
-                if MISSING_ITEM in error.read(256 * 1024):
-                    return None
-        except (OSError, HTTPException):
-            pass
-        finally:
-            error.close()
-        print(f"Skipping {filename}: {error}", file=sys.stderr)
-    except (OSError, HTTPException) as error:
+        signature = archive_request(url + ".sig")
+        if not signature or len(signature) > MAX_SIG:
+            return None
+        if archive_request(url, head=True) is not None:
+            return signature
+    except OSError as error:
         print(f"Skipping {filename}: {error}", file=sys.stderr)
 
 
@@ -223,7 +219,10 @@ def delete_verified(directory, verified, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="curl honors https_proxy, all_proxy and no_proxy. Use socks5h://host:port for proxy-side name resolution.",
+    )
     parser.add_argument("--delete", action="store_true", help="verify and delete archived duplicates")
     parser.add_argument("--testing", action="store_true", help="with --delete, ask before deleting each file")
     parser.add_argument(
