@@ -21,6 +21,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 ARCHIVE = "https://archive.archlinux.org/packages/.all/"
 KEYRING = "/usr/share/pacman/keyrings/archlinux.gpg"
 MAX_SIG = 64 * 1024
+MISSING_ITEM = b"The specified item's metadata does not exist or is unparseable."
 DAY_NS = 86_400 * 1_000_000_000
 LIBC = ctypes.CDLL(None, use_errno=True)
 PACKAGE = re.compile(
@@ -71,8 +72,18 @@ def archived_signature(filename):
                 return None
         return signature
     except HTTPError as error:
-        if error.code != 404:
-            print(f"Skipping {filename}: {error}", file=sys.stderr)
+        try:
+            if error.code in (404, 410):
+                return None
+            # The Internet Archive also returns 503 when the entire item is missing.
+            if error.code == 503 and error.url.startswith("https://archive.org/download/archlinux_pkg_"):
+                if MISSING_ITEM in error.read(256 * 1024):
+                    return None
+        except (OSError, HTTPException):
+            pass
+        finally:
+            error.close()
+        print(f"Skipping {filename}: {error}", file=sys.stderr)
     except (OSError, HTTPException) as error:
         print(f"Skipping {filename}: {error}", file=sys.stderr)
 
