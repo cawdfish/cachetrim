@@ -2,11 +2,14 @@
 """Remove uninstalled pacman cache files recoverable from the Arch archives."""
 
 import argparse
+import ctypes
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
@@ -18,6 +21,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 ARCHIVE = "https://archive.archlinux.org/packages/.all/"
 KEYRING = "/usr/share/pacman/keyrings/archlinux.gpg"
 MAX_SIG = 64 * 1024
+DAY_NS = 86_400 * 1_000_000_000
+LIBC = ctypes.CDLL(None, use_errno=True)
 PACKAGE = re.compile(
     r"(?P<name>[\w@+][\w@+.-]*)-"
     r"(?P<version>(?:\d+:)?[\w+.~@]+-\d+(?:\.\d+)?)-"
@@ -77,7 +82,39 @@ def identity(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def candidates(directory, installed):
+def birthtime_ns(directory, filename):
+    # Linux statx exposes birth time even on Python versions without os.statx.
+    if hasattr(os, "statx"):
+        return os.statx(filename, os.STATX_BTIME, dir_fd=directory,
+                        follow_symlinks=False).stx_btime_ns
+
+    # Fixed layout from linux/stat.h: 256 bytes, mask at 0, stx_btime at 0x50.
+    AT_SYMLINK_NOFOLLOW = 0x100
+    STATX_BTIME = 0x800
+    buf = ctypes.create_string_buffer(256)
+    if LIBC.statx(directory, os.fsencode(filename), AT_SYMLINK_NOFOLLOW, STATX_BTIME, buf):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), filename)
+    if struct.unpack_from("=I", buf)[0] & STATX_BTIME:
+        seconds, nanos = struct.unpack_from("=qI", buf, 0x50)
+        return seconds * 1_000_000_000 + nanos
+    return None
+
+
+def eligible_identity(directory, filename, cutoff_ns):
+    info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+    original = identity(info)
+    if not original or cutoff_ns is None:
+        return original
+    if max(info.st_mtime_ns, info.st_ctime_ns) >= cutoff_ns:
+        return None
+    created = birthtime_ns(directory, filename)
+    if created is not None and created >= cutoff_ns:
+        return None
+    return original
+
+
+def candidates(directory, installed, cutoff_ns):
     groups = {}
     for filename in os.listdir(directory):
         match = PACKAGE.fullmatch(filename)
@@ -87,7 +124,7 @@ def candidates(directory, installed):
         if package in installed:
             continue
         try:
-            original = identity(os.stat(filename, dir_fd=directory, follow_symlinks=False))
+            original = eligible_identity(directory, filename, cutoff_ns)
         except FileNotFoundError:
             continue
         if original:
@@ -111,8 +148,8 @@ def matches(directory, filename, original, signature, keys):
         ).returncode == 0
 
 
-def verified_files(directory, keys):
-    groups = candidates(directory, installed_packages())
+def verified_files(directory, keys, cutoff_ns):
+    groups = candidates(directory, installed_packages(), cutoff_ns)
     if not groups:
         return {}
 
@@ -166,8 +203,7 @@ def delete_verified(directory, verified, args):
         if not os.path.samestat(opened, cache.stat(follow_symlinks=False)):
             raise ValueError("cache directory changed during the scan")
         try:
-            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-            if identity(info) != original:
+            if eligible_identity(directory, filename, args.cutoff_ns) != original:
                 continue
             os.unlink(filename, dir_fd=directory)
             print(filename)
@@ -179,6 +215,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--delete", action="store_true", help="verify and delete archived duplicates")
     parser.add_argument("--testing", action="store_true", help="with --delete, ask before deleting each file")
+    parser.add_argument(
+        "--age", type=int, metavar="DAYS",
+        help="only delete files whose latest creation, modification or status change is older than DAYS × 24 hours",
+    )
     parser.add_argument("cachedir", nargs="?")
     args = parser.parse_args()
     if not args.delete:
@@ -186,6 +226,9 @@ def main():
         return
     if not args.cachedir:
         parser.error("--delete requires a cache directory")
+    if args.age is not None and args.age < 0:
+        parser.error("--age must be a non-negative integer")
+    args.cutoff_ns = None if args.age is None else time.time_ns() - args.age * DAY_NS
 
     path = Path(args.cachedir)
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -195,7 +238,7 @@ def main():
         if not os.access(".", os.W_OK | os.X_OK, dir_fd=directory):
             parser.error(f"cannot delete files in {path}")
         with os.fdopen(os.memfd_create("archlinux.gpg"), "wb") as keys:
-            verified = verified_files(directory, keys.fileno())
+            verified = verified_files(directory, keys.fileno(), args.cutoff_ns)
         delete_verified(directory, verified, args)
     finally:
         os.close(directory)
