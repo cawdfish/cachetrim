@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Remove uninstalled pacman cache files recoverable from the Arch archives."""
+"""Remove archived duplicates from the pacman cache. Keep the installed version
+and its two closest predecessors, retaining three cached versions when available."""
 
 import argparse
 import ctypes
@@ -11,6 +12,8 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import cmp_to_key
+from itertools import groupby, islice
 from pathlib import Path
 from urllib.parse import quote
 
@@ -121,14 +124,54 @@ def eligible_identity(directory, filename, cutoff_ns):
     return original
 
 
+def cached_packages(filenames):
+    cached = {}
+    for filename in filenames:
+        if filename.endswith(".sig"):
+            continue
+        match = PACKAGE.fullmatch(filename)
+        if match:
+            cached.setdefault(match["name"], []).append((filename, match["version"]))
+    return cached
+
+
+def protected_packages(directory, cached, installed):
+    # Use pacman's ordering, including epochs, release numbers and equivalent versions.
+    vercmp = ctypes.CDLL("libalpm.so").alpm_pkg_vercmp
+    vercmp.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+    version_key = cmp_to_key(lambda a, b: vercmp(a.encode(), b.encode()))
+    protected = set(installed)
+    for name, current in installed:
+        if name not in cached:
+            continue
+        versions = set()
+        for filename, version in cached[name]:
+            try:
+                info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if identity(info) and info.st_size:
+                versions.add(version)
+
+        # Only use newer versions to fill gaps after the installed version and older ones.
+        current_key = version_key(current)
+        ordered = sorted(versions, key=lambda v: (version_key(v) <= current_key, version_key(v)),
+                         reverse=True)
+        for _, group in islice(groupby(ordered, key=version_key), 3):
+            protected.update((name, version) for version in group)
+    return protected
+
+
 def candidates(directory, installed, cutoff_ns):
+    filenames = os.listdir(directory)
+    protected = protected_packages(directory, cached_packages(filenames), installed)
     groups = {}
-    for filename in os.listdir(directory):
+    for filename in filenames:
         match = PACKAGE.fullmatch(filename)
         if not match:
             continue
         package = match["name"], match["version"]
-        if package in installed:
+        if package in protected:
             continue
         try:
             original = eligible_identity(directory, filename, cutoff_ns)
@@ -187,13 +230,14 @@ def delete_verified(directory, verified, args):
         return
     cache = Path(args.cachedir).absolute()
     opened = os.fstat(directory)
-    installed = installed_packages()
+    cached = cached_packages(os.listdir(directory))
+    protected = protected_packages(directory, cached, installed_packages())
     for filename, (package, original) in verified.items():
         # Only a verified basename belonging to this exact package may be unlinked.
         match = PACKAGE.fullmatch(filename)
         if not match or (match["name"], match["version"]) != package:
             continue
-        if not original or package in installed:
+        if not original or package in protected:
             continue
         if args.testing:
             print(f"Delete {str(cache / filename)!r}? [y/N] ", end="", file=sys.stderr, flush=True)
@@ -202,9 +246,9 @@ def delete_verified(directory, verified, args):
                 return
             if answer.strip().lower() not in ("y", "yes"):
                 continue
-            # An installation may have finished while we waited for input.
-            installed = installed_packages()
-            if package in installed:
+            # The installed version or its cached predecessors may have changed.
+            current = {p for p in installed_packages() if p[0] == package[0]}
+            if package in protected_packages(directory, cached, current):
                 continue
 
         if not os.path.samestat(opened, cache.stat(follow_symlinks=False)):
