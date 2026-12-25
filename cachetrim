@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Remove archived duplicates from the pacman cache. Keep the installed version
-and its two closest predecessors, retaining three cached versions when available."""
+"""Remove archived duplicates from the pacman cache. Keep all versions newer
+than the installed version, plus the three newest at or below it."""
 
 import argparse
 import ctypes
@@ -127,8 +127,6 @@ def eligible_identity(directory, filename, cutoff_ns):
 def cached_packages(filenames):
     cached = {}
     for filename in filenames:
-        if filename.endswith(".sig"):
-            continue
         match = PACKAGE.fullmatch(filename)
         if match:
             cached.setdefault(match["name"], []).append((filename, match["version"]))
@@ -144,8 +142,15 @@ def protected_packages(directory, cached, installed):
     for name, current in installed:
         if name not in cached:
             continue
+        current_key = version_key(current)
         versions = set()
         for filename, version in cached[name]:
+            # Newer versions, including standalone signatures, never count toward the three.
+            if version_key(version) > current_key:
+                protected.add((name, version))
+                continue
+            if filename.endswith(".sig"):
+                continue
             try:
                 info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
@@ -153,10 +158,7 @@ def protected_packages(directory, cached, installed):
             if identity(info) and info.st_size:
                 versions.add(version)
 
-        # Only use newer versions to fill gaps after the installed version and older ones.
-        current_key = version_key(current)
-        ordered = sorted(versions, key=lambda v: (version_key(v) <= current_key, version_key(v)),
-                         reverse=True)
+        ordered = sorted(versions, key=version_key, reverse=True)
         for _, group in islice(groupby(ordered, key=version_key), 3):
             protected.update((name, version) for version in group)
     return protected
